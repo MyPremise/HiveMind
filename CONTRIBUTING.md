@@ -32,9 +32,27 @@ Types map to versions: `fix` → patch, `feat` → minor, breaking → major (mi
 
 ## CI and releases
 
-- Every PR: PR title check. Once code exists: format, lint and test on Linux, Windows and macOS.
-- Releases: pushing a `vX.Y.Z` tag builds binaries for each OS and architecture and publishes a GitHub Release with a generated changelog.
-- Dependencies are updated by Dependabot weekly, grouped into one PR.
+**Required checks on every PR** (code checks start with the first Go code):
+
+| Check | What it does |
+|---|---|
+| `pr-title` | PR title follows Conventional Commits |
+| `lint` | `golangci-lint` (formatting, `go vet`, ...), and `go mod tidy` leaves no diff |
+| `test` | `go test -race ./...` on Linux, Windows and macOS |
+| `build` | `goreleaser build --snapshot`: cross-compiles every OS/arch target |
+| `vuln` | `govulncheck` on dependencies |
+
+From 0.1.0, an end-to-end job also runs on Linux: Docker Compose starts a hive and two nodes, then checks the `/nod` mount, reads, writes and `hm exec`.
+
+**Scheduled**: CodeQL weekly. Dependabot updates Go modules and GitHub Actions weekly, grouped into one PR.
+
+**Releases**:
+
+1. [release-please](https://github.com/googleapis/release-please) keeps a release PR open with the next version and a `CHANGELOG.md` entry, both derived from the Conventional Commits on `main`.
+2. Merging that PR tags `vX.Y.Z`.
+3. GoReleaser builds `hm` for Linux, Windows and macOS (amd64 and arm64), publishes checksums with cosign signatures, and attaches everything to a GitHub Release. From 0.1.0 it also pushes the hive image to `ghcr.io/mypremise/hivemind`.
+
+HiveMind ships as one binary, `hm`. See [Distribution](docs/overview.md#distribution).
 
 ## Versioning
 
