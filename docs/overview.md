@@ -1,7 +1,7 @@
 # HiveMind — Design Overview
 
 > Status: design, pre-code. Living document: decisions marked **Decided**, the rest under [Open questions](#9-open-questions).
-> Last updated: 2026-12-07
+> Last updated: 2026-12-08
 
 ## 1. What it is
 
@@ -41,6 +41,7 @@ The metaphor stops at "hive": no bees or drones.
 ```
                    ┌ interactive shell   (humans)
                    ├ file explorer       (humans)
+                   ├ web dashboard       (humans)
 core               ├ /nod mount          (humans + agents)
 (node connection,  ├ hm CLI              (scripts + agents)
  files, exec,      └ MCP server          (agents)
@@ -70,6 +71,66 @@ Agents don't use an interactive terminal: they run one-shot commands and use fil
 
 Note for agents: grepping a whole remote tree through the mount costs one network round trip per file. Running `rg` on the node via exec is much faster.
 
+### Command routing
+
+**Decided: the hive's shell picks the node from the working directory (cwd), so an agent's ordinary Bash tool runs commands where the files are.**
+
+```bash
+cd /nod/desktop/C/proj && npm test   # runs on desktop, in C:\proj
+cd /nod/vm1/srv/api && npm test      # runs on vm1
+cd /tmp && npm test                  # runs in the hive itself
+```
+
+- Agents send whole command strings (`bash -c "cd /nod/... && ..."`), so the shell looks at the cwd **and** at the first `/nod/<node>` in the string. It doesn't try to fully parse shell syntax: the rules stay simple and predictable, and an ambiguous command produces a warning instead of a silent guess.
+- **Several nodes in one command** (`diff /nod/desktop/... /nod/vm1/...`): runs in the hive; files are read through the mount. Exception: `cp`/`mv` between nodes are turned into a direct node → node transfer, so large files don't pass through the hive twice.
+- Paths are translated both ways: `/nod/desktop/C/x` → `C:\x` going out, and paths in the output (e.g. error locations) back to `/nod/...`, so the agent can open them.
+- Windows nodes run agent commands in a bash-compatible shell (Git Bash or WSL), because agents write bash syntax.
+- Environment, stdin, timeouts and Ctrl+C reach the remote process; background processes are tracked and cleaned up.
+
+Network latency per command is one round trip, the same as SSH, and negligible next to the seconds an agent spends per step. What must be avoided is a single action turning into thousands of round trips through the mount.
+
+### The hive
+
+**Decided: a hive is a small, disposable workbench.** Data stays on the nodes; reading through `/nod` streams it without storing it on the hive's disk.
+
+- The hive's disk holds only the OS and tools (agents preinstalled in the image), the agents' own state (`~/.claude` etc., kept on a volume), hive config and scratch space. An on-disk file cache is optional, per hive.
+- No distributed storage: nodes hold their data independently; `/nod` already gives the single view. Replication would bring consensus, conflicts and offline problems, and dilute "the node owns its data".
+- Each controller may run its own local hive; several hives can mount the same nodes. Work data is then shared, agent sessions are not.
+- Context follows where it is stored: agent sessions follow the hive; project context (CLAUDE.md, docs, git) follows the node. Keep important context in project files. To carry sessions across devices, run one shared hive on an always-on machine.
+
+**Decided: a hive is location-independent.** 0.1.0 only runs it locally on the controller, but nothing may assume that:
+
+- A hive is complete as **an image + one state volume + its config**. It talks to controllers only over the network (`hm attach`, signed commands), never through a shared disk. This also keeps controller keys out of the hive.
+- The runtime sits behind an interface (Docker/Podman, lightweight VM such as Firecracker, WSL2 or Lima, or a plain process for development).
+- The state location is configurable and may be a node path, so a hive can keep nothing of its own and moving it means starting it elsewhere.
+- The write path leaves room for an overlay layer (see write staging in §9).
+- A declarative `hive.yaml` defines a hive reproducibly:
+
+```yaml
+name: dev
+runtime: docker
+placement: labserver          # or local, auto
+image: hivemind/base
+tools: [python, node, cuda]
+agents: [claude, codex]
+state: /nod/labserver/hive-state/dev
+nodes:
+  desktop: { "C:/proj": rw }
+  gpu1:    { "/data/exp": r }
+resources: { cpu: 4, mem: 8G }
+```
+
+**Where to run it.** Many file round trips flow between hive and nodes; only terminal I/O flows between a person and the hive. So a hive belongs **near the data**, not near the person (as with VS Code Remote).
+
+| | Hive on the controller (laptop) | Hive on a server near the nodes |
+|---|---|---|
+| Setup | No extra machine | Needs an always-on host |
+| Laptop closed | Agents stop | Agents keep working |
+| Network | Laptop behind NAT and moving: needs a mesh (Tailscale) | Stable address: nodes can dial out to it |
+| Sessions across devices | No | Yes |
+| Hive ↔ node round trips | Long when nodes are remote | Short |
+| Controller key | On the same machine as the agents (container isolation only) | On a different machine |
+
 ### File semantics across OSes
 
 **Decided: Windows nodes follow WSL's DrvFs behavior** (how WSL shows `C:\` as `/mnt/c`), so users meet rules they already know.
@@ -89,6 +150,33 @@ The work is mostly a test matrix across Windows, Linux and macOS nodes, not the 
 ### File explorer
 
 Main use: moving files between nodes. Copies between two nodes must go **node → node directly**, never through the PC that is showing the explorer window (see open questions).
+
+### Dashboard
+
+**Decided: a web dashboard is one more thin view** on the core, using the same API as the CLI; no dashboard-only logic. Its files are embedded in `hm` (`go:embed`), so it stays one binary.
+
+**Decided: the dashboard served by a hive can view, browse, review and approve, but never change permissions.** Permission changes are sent to a controller, which signs them; controller keys never leave the controller. The dashboard listens only on localhost or the tailnet and always requires authentication.
+
+```
+hive dashboard (view, browse, review, approve)  ──request──▶  controller (signs)  ──▶  nodes
+```
+
+Planned screens:
+
+| Screen | Shows | Ties to |
+|---|---|---|
+| Topology | hives, nodes, online state, RTT, hive location | latency-aware placement |
+| File explorer | all nodes as one tree; drag to copy node → node directly | roadmap 0.3.0 |
+| Agent activity | live commands per node, files touched, stop button | actor field on requests |
+| Write staging review | changes across machines as a diff; apply or discard | write staging |
+| Approval inbox | destructive commands, ambiguous routing awaiting a person | approval flow for agent actions |
+| Permissions | effective permissions per node and hive, delegation tree | `hm policy show`, delegation |
+| Audit log | who (person or agent) did what, where | audit logging |
+| Web terminal | a node's native shell in the browser (xterm.js) | roadmap 0.4.0 |
+| Resources | CPU, memory, transfer and caps per hive and node | pay for what you use |
+| Hive management | move, sleep, scheduled and ephemeral hives | flexible hive features |
+
+A read-only first version (topology, agent activity, staging diff) is enough to show agents working across machines and their changes being reviewed.
 
 ### Distribution
 
@@ -116,7 +204,7 @@ Whether a device is a controller depends on holding a controller key, not on whi
 |---|---|
 | `r` | list, stat, read |
 | `w` | create, modify, delete, move |
-| `x` | run commands whose working directory is inside that path |
+| `x` | run commands whose working directory is inside that path (the command is then sandboxed to the hive's paths; see [Command sandboxing](#command-sandboxing)) |
 
 ```yaml
 # node agent config on "desktop"
@@ -149,6 +237,40 @@ The effective permission is the grant **∩** the ceiling. A compromised control
 - Permissions are checked against the **real path after resolving symlinks**, on every OS. A link inside an allowed path that points outside it (e.g. `proj/evil → ~/.ssh`) gives no access. The check and the access must be atomic, so a link swapped in between can't slip through (no TOCTOU).
 - The node's config is final. The hive can only request.
 
+### Command sandboxing
+
+**Decided: commands a node runs are confined to the hive's allowed paths by an OS sandbox.**
+
+Without it, file access and command execution follow different rules. File operations through `/nod` are checked by the node on every request. A command is only checked where it starts (the `x` bit on its working directory); once running, the process has everything its `run_as` account has:
+
+```bash
+cd /nod/desktop/C/proj          # allowed: rwx
+cat C:/Users/rim/.ssh/id_rsa    # runs on the node as rim; the OS lets rim read it
+```
+
+The process opens the file through the OS directly, so the node never gets to check it. With a sandbox, the kernel refuses any path outside the hive's grant, for the command and every process it starts. Files and commands then obey the same path permissions.
+
+| OS | Mechanism |
+|---|---|
+| Linux | Landlock (kernel 5.13+, no root needed; inherited by child processes, can't be lifted) |
+| macOS | sandbox profile |
+| Windows | AppContainer or a restricted token (hardest; needs ACL changes on allowed folders) |
+| All | defense in depth: a dedicated low-privilege `run_as` account per hive |
+
+Default rules, so ordinary tools keep working:
+
+| Paths | Rule |
+|---|---|
+| Granted to the hive | as granted |
+| System (executables, libraries) | read-only |
+| Temporary files | a per-hive temp directory |
+| Tool caches (`~/.npm`, ...) | redirected to a per-hive cache directory |
+| Everything else in the home directory (`~/.ssh`, browser data, ...) | denied |
+
+Performance cost is negligible: rules are set once per command (microseconds to about a millisecond) and checked when a file is opened, not on every read or write; one network round trip per command already costs far more. The real cost is compatibility: getting the default allow list right.
+
+Nodes that can't sandbox (e.g. Linux older than 5.13, common on lab servers) fall back to namespace-based isolation such as bubblewrap, or are marked "command isolation unavailable" in `info` and shown with a warning.
+
 ### Delegation
 
 **Decided: grants are delegable from the start; nested hives are built after v1.**
@@ -169,6 +291,29 @@ hive "project"            /proj        rwx   (granted by a controller)
 - A sub-hive sees a flat `/nod/<node>/...`, not `/nod/<parent>/nod/<node>/...`.
 
 Why decide now: the grant format and wire protocol freeze at 1.0. Grants therefore carry a signed delegation chain from v1, so nested hives can be added later without breaking compatibility.
+
+### Requesting more access
+
+**Decided: an agent may request more access, never grant it to itself.**
+
+The narrower the grants (especially in delegated sub-hives), the more often an agent hits a wall: a shared library next door, another log directory, an output path. A denial therefore tells the agent the proper way forward, so it doesn't try workarounds:
+
+```
+agent:  Read /nod/vm1/var/log/nginx/error.log
+node:   denied by HiveMind policy. If needed:
+        hm request vm1:/var/log/nginx r --reason "..."
+agent:  hm request vm1:/var/log/nginx r --reason "find the cause of the 502s"
+inbox:  [vm1] /var/log/nginx  read  1h  reason: find the cause of the 502s   [Approve] [Deny]
+person approves → the controller signs a grant → the node applies it (∩ ceiling)
+```
+
+- A request is not a grant. Only a person on a controller approves; the hive still can't change permissions.
+- Requests beyond the node's ceiling are refused automatically, with a hint to ask whoever administers that node.
+- Approvals are narrow and short: exactly the requested path and bits, with a time limit (e.g. 1 hour) by default.
+- The approval screen shows the exact path and bits and warns on sensitive paths (`.ssh`, a whole home directory, ...): a prompt-injected agent may ask for `~/.ssh` with a plausible reason.
+- Requests are rate-limited, so people aren't trained to approve without reading.
+- Every request and decision is audit-logged.
+- With delegation, a request from a sub-hive goes first to its parent, which may grant it **without a person** if it lies within the parent's own access (attenuation keeps this safe). Only requests that truly widen access reach a person.
 
 ## 6. Roadmap
 
@@ -225,10 +370,15 @@ Fair objection: SSH is mature and audited; a new tool adds attack surface. So Hi
 ## 9. Open questions
 
 **Big picture (settle before code)**
-- **Components and placement**: where `hm` runs, which machine hosts a hive. Recommended: a hive runs in a container or lightweight VM, which isolates agents.
+- **Components and placement**: where `hm` runs, which machine hosts a hive. Recommended: a hive runs in a container or lightweight VM, which isolates agents. Direction (see [The hive](#the-hive)): support both; default local on the controller, recommended on a server near the nodes when nodes are remote.
+  - *0.1.0 runtime (under discussion)*: when the hive runs on the controller, runtime isolation is the only wall between a possibly prompt-injected agent and the controller key, so this is a security choice. Mounting `/nod` inside a rootful Docker container needs `CAP_SYS_ADMIN` + `/dev/fuse`, which weakens exactly that isolation; a rootless container (Podman, or rootless Docker) can mount FUSE inside its user namespace with only `/dev/fuse`. On Windows/macOS both run inside a VM, so the host (and its key) sits behind a VM boundary; on Linux the kernel is shared. A raw WSL2 distro is Windows-only and by default auto-mounts `C:\` and lets Linux run Windows executables (interop), both of which must be turned off. Leaning: rootless container first (Podman preferred; the Docker-compatible API covers both with one client), rootful Docker only with a warning, a lightweight VM runtime later, plain-process mode for development only. Constraint for the protocol choice: an unprivileged mount means a FUSE client in the hive, not the kernel 9P client.
 - **Hive ↔ node protocol**: 9P vs. a custom protocol over gRPC/QUIC. The design must minimize round trips (batching, readahead, metadata caching).
 - **Network**: recommended: Tailscale installed on each device (not embedded at first), transport behind an interface so Headscale or iroh can replace it.
 - **Node enrollment and identity**: `hm join` flow.
+- **Offline nodes**: a sleeping laptop must not hang the agent on the mount. Proposed: move from "Can wait" to here; short timeouts, fail fast, offline state in `info`.
+- **Ambiguous routing**: when the shell can't tell which node a command is for, refuse (with a hint) or warn and run in the hive? Recommended: refuse, since a wrong guess could run a destructive command on the wrong machine.
+- **Host mode**: let an agent installed on the host (not in the hive) use `/nod` and `hm exec`? Convenient, but on a controller device the agent could reach the controller key and sign itself wider grants. Options: unsupported, or allowed only on non-controller devices / with a warning.
+- **Paths outside the grant**: hidden entirely, or visible but `EACCES`? Recommended: hidden (reveals less).
 
 **Can wait**
 - Human vs. agent: an "actor" field on every request in v1, with an approval flow for agent writes and exec later?
@@ -237,4 +387,13 @@ Fair objection: SSH is mature and audited; a new tool adds attack surface. So Hi
 - Offline node behavior, audit logging, session reattach across devices.
 - Nested hives: how revoking a parent's grant cascades to its sub-hives, and how the delegation chain is audit-logged.
 - Node agent resource use. Direction: *pay for what you use*. An idle agent does almost nothing. Background features (session hold, change notification, metadata cache) are opt-in per hive. Optional resource caps per hive (CPU, memory, transfer rate, priority), unlimited by default.
-- File explorer: recommended: the hive exports `/nod` over WebDAV/SMB (native explorers mount it as a network drive) and uses server-side copy for node → node transfers. Web UI later.
+- Flexible hive features (the design above keeps room for them):
+  - **Move**: `hm hive move dev --to labserver` (save state, stop, copy, start; sessions continue).
+  - **Hive on a node**: when the hive host is itself a node, `/nod/<that node>` uses the local disk directly instead of the network.
+  - **Ephemeral hives**: `hm hive run --ephemeral -- <agent task>`, one isolated hive per task; with delegation, one sub-hive per task.
+  - **Sleep and wake**: an idle hive stops and wakes on attach or a scheduled task.
+  - **Scheduled agent runs**: e.g. a nightly log review across all nodes.
+  - **Several people attached** to one hive at once, with the actor recorded on each request.
+  - **Write staging**: agent writes go to an overlay in the hive; `hm diff` shows the changes across machines; `hm apply` / `hm discard`. A concrete form of the approval flow for agent writes. Covers file writes only, not side effects of commands run on nodes.
+  - **Latency-aware placement** (`placement: auto`): measure RTT from candidate hosts to each node, weight by usage, place the hive where total latency is lowest, suggest a move when usage changes.
+- File explorer: recommended: the hive exports `/nod` over WebDAV/SMB (native explorers mount it as a network drive) and uses server-side copy for node → node transfers. The web UI is the dashboard's file explorer screen (see [Dashboard](#dashboard)).
