@@ -87,7 +87,7 @@ cd /tmp && npm test                  # runs in the hive itself
 - Windows nodes run agent commands in a bash-compatible shell (Git Bash or WSL), because agents write bash syntax.
 - Environment, stdin, timeouts and Ctrl+C reach the remote process; background processes are tracked and cleaned up.
 
-Network latency per command is one round trip, the same as SSH, and negligible next to the seconds an agent spends per step. What must be avoided is a single action turning into thousands of round trips through the mount.
+Network latency per command is one round trip, the same as SSH, and negligible next to the seconds an agent spends per step. What must be avoided is a single action turning into thousands of round trips through the mount (see "Large reads through the mount" in [Open questions](#9-open-questions)).
 
 ### The hive
 
@@ -339,6 +339,7 @@ The **wire protocol has its own version**, separate from the app version. Nodes 
 | Agent → remote machine over SSH (MCP) | ssh-remote-mcp, MCP-SSH | agent must use special tools; no shared namespace |
 | Resource layer for agents | Ridge | mediation API, no mount |
 | Running agents on many machines | hyodar/hive, AI Maestro, HivemindOS | one agent per machine + task delegation, not one agent across machines |
+| Agent IDE with remote runtimes | [Orca](https://github.com/stablyai/orca) | each worktree runs on one host (local, SSH, `orca serve`, per-workspace VM); agents run as you, no cross-machine namespace, no per-path permissions |
 | Remote file access | sshfs, rclone mount | one remote at a time, no exec routing |
 | Prior art: remote machines in your namespace | Plan 9 (`/n`, `cpu`), u-root `cpu` | the original idea HiveMind builds on; per-user, Unix-centric, no per-path permissions delegated to agents |
 
@@ -360,6 +361,20 @@ For one person reaching one machine, SSH is enough. HiveMind doesn't replace SSH
 `authorized_keys` forced commands and chroot exist, but are too coarse to say "this agent gets `C:/proj` read-write and nothing else". sshfs mounts one remote at a time, still runs commands locally, and has no per-path policy. SSH MCP servers give the agent special tools instead of a shared namespace, and no permission model.
 
 Fair objection: SSH is mature and audited; a new tool adds attack surface. So HiveMind leaves transport to proven layers (Tailscale, or SSH) and concentrates on the permission layer.
+
+### Why not Orca?
+
+Orca is the most popular tool in this space, and it is good at what it does: many agents in parallel, each in its own worktree, on your laptop, a remote host or a fresh VM, steered from desktop, phone or Slack. It avoids command routing entirely by sending the agent to the machine where the files are. HiveMind makes a different bet:
+
+| | Orca | HiveMind |
+|---|---|---|
+| Unit of work | One worktree on one host | One hive over many nodes |
+| Task spanning machines (compare configs on two LBs, grep logs on three VMs) | Not possible for one agent; split into per-host agents and merge by hand | One agent, ordinary paths under `/nod/*` |
+| What the agent can touch | Everything its user account can, on that host | Granted paths only (ceiling ∩ grant), per hive |
+| Enforcement | The agent's own approval mode (default Full access); rules given to the model, which its docs say are not guaranteed | Node-side path checks + OS sandbox on exec; a prompt-injected agent can't widen its own access |
+| Splitting work | Coordinator starts workers in new worktrees, same access as you | Sub-hives get a signed subset of the parent's access |
+
+They can coexist: Orca is a UI and orchestrator for agents, HiveMind is the multi-machine namespace and permission layer those agents could run on top of (an Orca workspace whose host is a hive).
 
 ## 8. Non-goals
 
@@ -396,4 +411,5 @@ Fair objection: SSH is mature and audited; a new tool adds attack surface. So Hi
   - **Several people attached** to one hive at once, with the actor recorded on each request.
   - **Write staging**: agent writes go to an overlay in the hive; `hm diff` shows the changes across machines; `hm apply` / `hm discard`. A concrete form of the approval flow for agent writes. Covers file writes only, not side effects of commands run on nodes.
   - **Latency-aware placement** (`placement: auto`): measure RTT from candidate hosts to each node, weight by usage, place the hive where total latency is lowest, suggest a move when usage changes.
+- **Large reads through the mount** (direction decided, mechanism later): one agent in the hive stays the model; per-node LLM agents talking to a top agent were considered and not adopted as the default (summaries lose detail for cross-machine work, prompt injection can spread between agents, agent logins and token cost on every node, slower and non-deterministic). Instead, when an action would read a lot through `/nod` (a big file or tree), HiveMind switches to a cheaper path automatically. Cases that hit the mount: the agent's built-in search tools (Grep/Glob run in the hive), and commands spanning several nodes, which run in the hive. Ideas, unsettled: a size/file-count threshold; pushing the search down to each node and merging results in the hive; a node-side search operation in the protocol. Heavy multi-step local work can later go to a sub-hive on that node (delegation, hive on a node).
 - File explorer: recommended: the hive exports `/nod` over WebDAV/SMB (native explorers mount it as a network drive) and uses server-side copy for node → node transfers. The web UI is the dashboard's file explorer screen (see [Dashboard](#dashboard)).
