@@ -1,7 +1,7 @@
 # HiveMind — Design Overview
 
 > Status: design, pre-code. Living document: decisions marked **Decided**, the rest under [Open questions](#9-open-questions).
-> Last updated: 2026-12-08
+> Last updated: 2026-12-10
 
 ## 1. What it is
 
@@ -340,6 +340,8 @@ The **wire protocol has its own version**, separate from the app version. Nodes 
 | Resource layer for agents | Ridge | mediation API, no mount |
 | Running agents on many machines | hyodar/hive, AI Maestro, HivemindOS | one agent per machine + task delegation, not one agent across machines |
 | Agent IDE with remote runtimes | [Orca](https://github.com/stablyai/orca) | each worktree runs on one host (local, SSH, `orca serve`, per-workspace VM); agents run as you, no cross-machine namespace, no per-path permissions |
+| Control plane for agents on many machines | [T3 Code](https://github.com/pingdotgg/t3code) | one server per machine; agents delegate whole tasks to agents on linked machines and get reports back; permissions are the agents' approval modes |
+| Terminal runtime for agents | [herdr](https://github.com/herdrdev/herdr) | keeps agent terminals alive across detach, shows which agent is blocked, agents drive panes over a socket API; each SSH machine runs its own server, shown in one window; no permissions beyond SSH |
 | Remote file access | sshfs, rclone mount | one remote at a time, no exec routing |
 | Prior art: remote machines in your namespace | Plan 9 (`/n`, `cpu`), u-root `cpu` | the original idea HiveMind builds on; per-user, Unix-centric, no per-path permissions delegated to agents |
 
@@ -362,19 +364,46 @@ For one person reaching one machine, SSH is enough. HiveMind doesn't replace SSH
 
 Fair objection: SSH is mature and audited; a new tool adds attack surface. So HiveMind leaves transport to proven layers (Tailscale, or SSH) and concentrates on the permission layer.
 
-### Why not Orca?
+### Why not Orca or T3 Code?
 
-Orca is the most popular tool in this space, and it is good at what it does: many agents in parallel, each in its own worktree, on your laptop, a remote host or a fresh VM, steered from desktop, phone or Slack. It avoids command routing entirely by sending the agent to the machine where the files are. HiveMind makes a different bet:
+Orca and T3 Code are the most popular tools in this space, and they are good at what they do: many agents in parallel, each in its own worktree, on your laptop, a remote host or a VM, steered from desktop, phone or (Orca) Slack. Both avoid command routing entirely by running the agent on the machine where the files are. T3 Code also links machines: an agent hands a whole task to an agent on another machine and gets a report back, and a thread can move to another machine with its Git state. HiveMind makes a different bet:
 
-| | Orca | HiveMind |
-|---|---|---|
-| Unit of work | One worktree on one host | One hive over many nodes |
-| Task spanning machines (compare configs on two LBs, grep logs on three VMs) | Not possible for one agent; split into per-host agents and merge by hand | One agent, ordinary paths under `/nod/*` |
-| What the agent can touch | Everything its user account can, on that host | Granted paths only (ceiling ∩ grant), per hive |
-| Enforcement | The agent's own approval mode (default Full access); rules given to the model, which its docs say are not guaranteed | Node-side path checks + OS sandbox on exec; a prompt-injected agent can't widen its own access |
-| Splitting work | Coordinator starts workers in new worktrees, same access as you | Sub-hives get a signed subset of the parent's access |
+| | Orca | T3 Code | HiveMind |
+|---|---|---|---|
+| Unit of work | One worktree on one host | One thread on one machine (environment) | One hive over many nodes |
+| Task spanning machines (compare configs on two LBs, grep logs on three VMs) | Not possible for one agent; split into per-host agents and merge by hand | Delegate a task per machine and read the reports; detail is lost in each summary | One agent, ordinary paths under `/nod/*` |
+| What the agent can touch | Everything its user account can, on that host | Everything its user account can, on that machine | Granted paths only (ceiling ∩ grant), per hive |
+| Enforcement | The agent's own approval mode (default Full access); rules given to the model, which its docs say are not guaranteed | The agent's own approval mode (default Full access); linked agents capped at the link's access level | Node-side path checks + OS sandbox on exec; a prompt-injected agent can't widen its own access |
+| Splitting work | Coordinator starts workers in new worktrees, same access as you | Delegated agents can't exceed the parent thread's mode; links are one-way, don't chain, and expire | Sub-hives get a signed subset of the parent's access, checked by the node |
 
-They can coexist: Orca is a UI and orchestrator for agents, HiveMind is the multi-machine namespace and permission layer those agents could run on top of (an Orca workspace whose host is a hive).
+When each machine's task stands on its own, per-machine agents are the simpler choice. HiveMind is for tasks that need one agent to see several machines at once, and for machines whose owner is not the agent's user.
+
+They can coexist: Orca and T3 Code are UIs and orchestrators for agents, HiveMind is the multi-machine namespace and permission layer those agents could run on top of (an Orca workspace or a T3 Code environment whose host is a hive). Likewise, herdr can run inside a hive to keep agent terminals and sessions alive, and its agents see `/nod/*` like any other process there.
+
+### Related research
+
+Mounting remote machines into one namespace, and moving computation to the data, are both well studied. HiveMind builds on them; it does not claim either idea.
+
+| Line of work | Examples | What it established | What HiveMind takes |
+|---|---|---|---|
+| Remote resources as one namespace | Plan 9 and 9P; [v9fs, 9P under Linux](https://www.usenix.org/legacy/events/usenix05/tech/freenix/full_papers/hensbergen/hensbergen_html/index.html) (USENIX 2005); [XCPU](https://www.slideshare.net/slideshow/xcpu3-workload-distribution-and-aggregation/4455324) (LANL, cluster services and remote execution through a namespace); u-root `cpu` | Per-process namespaces built from local, synthetic and remote file servers; remote execution that imports the caller's namespace | The `/nod/<node>` namespace; synthetic files for machine state |
+| Hiding remoteness, and why it breaks | Waldo et al., *A Note on Distributed Computing* (Sun Labs, 1994) | Treating remote operations as local ignores latency and partial failure, so it fails in exactly those cases | Remoteness stays visible: requests fail fast and clearly, never hang; cost shows in the interface |
+| Cost of user-space file systems | [To FUSE or Not to FUSE](https://www.usenix.org/conference/fast17/technical-sessions/presentation/vangoor) (FAST 2017) | FUSE costs from negligible to −83% throughput and up to 4× latency, depending on workload | A FUSE mount is not free; metadata-heavy scans (search, glob) are the bad case |
+| Moving computation to the data | Near-data processing: [Willow](https://usenix.org/conference/osdi14/technical-sessions/presentation/seshadri) (OSDI 2014), [Biscuit](https://ieeexplore.ieee.org/document/7551390) (ISCA 2016), earlier active disks | Running work where data lives avoids a host round trip per data-dependent operation | Run commands on the node that holds the files; push search down instead of reading through a mount |
+| Distributed and network file systems | NFS, AFS, Ceph | Shared storage with caching and consistency protocols | Not adopted: data stays on its node, one writer per path, no distributed storage |
+| Remote development | VS Code Remote, JetBrains Gateway | Put a server next to the files instead of mounting them | Same placement idea, across many machines at once |
+
+**What is new is the consumer.** Earlier systems served people and ordinary programs. HiveMind serves LLM agents, which changes several assumptions:
+
+| | Programs and people | LLM agents | What it enables |
+|---|---|---|---|
+| Intent | Arrives one system call at a time | A whole command or tool call is visible before it runs | Plan where to run it and check permissions before execution, much like a query planner |
+| Latency budget | Microseconds to milliseconds | Seconds per step | Room for planning, fetching only the named files, pushdown |
+| Trust | The user is trusted | The agent may be prompt-injected | Per-path grants set by the node, attenuating delegation, access requests |
+| Failure feedback | Error codes, or a hang | Error text is read and acted on | Errors that steer the agent to a cheaper or permitted action |
+| Cost | Bytes and latency | Bytes, latency, tokens and steps | Output shaping and machine-state files as new things to optimize |
+
+So the research question is not "a faster remote file system" but: **given an agent action that names data on several machines, where should it run to move the least data, within the permissions granted?** Whether the core needs a POSIX mount at all, or only the namespace plus this placement, is an open question (see [Open questions](#9-open-questions)).
 
 ## 8. Non-goals
 
@@ -384,7 +413,22 @@ They can coexist: Orca is a UI and orchestrator for agents, HiveMind is the mult
 
 ## 9. Open questions
 
+**Design risks (check before code builds on them)**
+
+What could make this design fail. Each risk names the proof of concept (PoC) that checks it.
+
+| Risk | Why it matters | Checked by |
+|---|---|---|
+| The core promise is still an open question | §3 promises that ordinary Read/Edit/Grep work because `/nod` is a real filesystem, while "Mount or namespace only" below questions that mount. The hive ↔ node protocol, the hive runtime (FUSE) and the scope of 0.1.0 all wait on it. | Agent runtime PoC + mount PoC: run the same tasks with and without the mount (bytes, round trips, tokens, steps) |
+| cwd routing hides that environments differ | Changing directory changes the OS, installed tools, environment and shell. Likely breakages: scripts that `cd` or use relative paths, `$(...)`, pipes and subshells, a tool present in the hive but not on the node. Translating paths back in output can never be complete. | Routing PoC: replay real agent command logs; measure how many route correctly, are ambiguous, or route wrong |
+| Dependence on agent runtime internals | Built-in file tools run inside the agent process, not through the shell. Redirecting them without a mount relies on runtime options and hooks (e.g. a system `rg` instead of the bundled one) that change every few weeks. | Agent runtime PoC on Claude Code and Codex; prefer mechanisms that survive runtime updates |
+| Many decisions, no evidence | Permissions, delegation, access requests, sandboxing and hive features are marked **Decided** with no code behind them, and the scope is large for a small team. | Not a PoC: build only what the PoCs need; treat decisions past 0.1.0 as direction and revisit them after the PoCs |
+| The landscape moves fast | Agent runtimes are adding remote execution, cloud sandboxes and SSH. Reaching several machines may become common on its own. | Not a PoC: keep the part others lack at the center (node-enforced permissions when the machine's owner is not the agent's user); re-check §7 at each release |
+
+Not at risk, whichever way the mount question goes: the permission model (ceiling ∩ grant, attenuating delegation), the node interface, and running work where the data is.
+
 **Big picture (settle before code)**
+- **Mount or namespace only** (under review): does the core need a POSIX mount of `/nod`, or only the namespace plus action placement (run single-node actions on the node, agent file tools mapped to node operations, multi-node actions as explicit operations or by moving only the files a command names, unclear cases refused with guidance)? Without a mount the hive needs no FUSE, the large-read problem mostly disappears and failures stay per request; arbitrary tools on paths from several nodes stop working. A mount could stay as an optional compatibility view. To be decided by running the same tasks both ways (bytes, round trips, tokens, steps). See [Related research](#related-research).
 - **Components and placement**: where `hm` runs, which machine hosts a hive. Recommended: a hive runs in a container or lightweight VM, which isolates agents. Direction (see [The hive](#the-hive)): support both; default local on the controller, recommended on a server near the nodes when nodes are remote.
   - *0.1.0 runtime (under discussion)*: when the hive runs on the controller, runtime isolation is the only wall between a possibly prompt-injected agent and the controller key, so this is a security choice. Mounting `/nod` inside a rootful Docker container needs `CAP_SYS_ADMIN` + `/dev/fuse`, which weakens exactly that isolation; a rootless container (Podman, or rootless Docker) can mount FUSE inside its user namespace with only `/dev/fuse`. On Windows/macOS both run inside a VM, so the host (and its key) sits behind a VM boundary; on Linux the kernel is shared. A raw WSL2 distro is Windows-only and by default auto-mounts `C:\` and lets Linux run Windows executables (interop), both of which must be turned off. Leaning: rootless container first (Podman preferred; the Docker-compatible API covers both with one client), rootful Docker only with a warning, a lightweight VM runtime later, plain-process mode for development only. Constraint for the protocol choice: an unprivileged mount means a FUSE client in the hive, not the kernel 9P client.
 - **Hive ↔ node protocol**: 9P vs. a custom protocol over gRPC/QUIC. The design must minimize round trips (batching, readahead, metadata caching).
