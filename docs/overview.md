@@ -1,11 +1,11 @@
 # HiveMind — Design Overview
 
 > Status: design, pre-code. Living document: decisions marked **Decided**, the rest under [Open questions](#9-open-questions).
-> Last updated: 2026-12-10
+> Last updated: 2026-12-12
 
 ## 1. What it is
 
-HiveMind groups your machines (desktops, laptops, VMs) into **hives**. A hive is a Linux environment where every member machine's root directory is mounted under `/nod/<node>`. From one place you can browse, move files and run commands on any of them, and AI coding agents such as Claude Code or Codex running in the hive can work across all of them.
+HiveMind groups your machines (desktops, laptops, VMs) into **hives**. A hive is a Linux environment where every member machine's root directory appears under `/nod/<node>` (whether as a POSIX mount or as a namespace only is still open; see [Open questions](#9-open-questions)). From one place you can browse, move files and run commands on any of them, and AI coding agents such as Claude Code or Codex running in the hive can work across all of them.
 
 ```
 hive "dev"
@@ -25,6 +25,10 @@ You can run several hives side by side, e.g. one for monitoring VMs and one for 
 | **hive** | A Linux environment grouping a set of nodes under `/nod/` |
 | **node** | A machine attached to a hive, visible at `/nod/<node>` |
 | **controller** | A device allowed to operate a hive (attach, add nodes, change settings) |
+| **node agent** | The HiveMind daemon on each node (`hm agent`) that serves files, runs commands and enforces permissions. Not an AI agent |
+| **ceiling** | The most a node may ever expose, set only on the node itself |
+| **grant** | What one hive may do on a node, per path; signed by a controller and capped by the ceiling |
+| **sub-hive** | A hive that received part of another hive's access by delegation; its parent is the **delegator** |
 
 The metaphor stops at "hive": no bees or drones.
 
@@ -32,8 +36,8 @@ The metaphor stops at "hive": no bees or drones.
 
 - **Humans and agents, equally.** One core, several thin views on top of it.
 - **Work where the data is.** Commands run on the node that holds the files; only output travels.
-- **Agents need no special tooling.** `/nod` is a real filesystem, so an agent's ordinary Read/Edit/Grep tools work across machines.
-- **Mixed OSes.** Each node keeps its own native shell (bash, PowerShell, ...).
+- **Agents need no special tooling.** Remote files are ordinary paths under `/nod`, so an agent's ordinary file tools and shell commands work across machines. Whether this needs a POSIX mount is open (see "Mount or namespace only" in [Open questions](#9-open-questions)).
+- **Mixed OSes.** Each node keeps its own native shell (bash, PowerShell, ...) for people; agent commands on Windows nodes run in a bash-compatible shell (see [Command routing](#command-routing)).
 - **Nodes stay in charge.** A node decides what each hive may do on it; a compromised hive can't exceed that.
 
 ## 4. Architecture
@@ -67,9 +71,9 @@ A node is defined as *anything that implements this interface*. This keeps the d
 
 ### Agents vs. the interactive shell
 
-Agents don't use an interactive terminal: they run one-shot commands and use file tools. So agents rely on the `/nod` mount plus non-interactive exec (`hm exec <node> -- <cmd>`) or MCP. The interactive shell, where `cd` into `/nod/<node>` switches to that node's native shell, is a human-facing view built later.
+Agents don't use an interactive terminal: they run one-shot commands and use file tools. So agents rely on the `/nod` namespace plus non-interactive exec (`hm exec <node> -- <cmd>`) or MCP. The interactive shell, where `cd` into `/nod/<node>` switches to that node's native shell, is a human-facing view built later.
 
-Note for agents: grepping a whole remote tree through the mount costs one network round trip per file. Running `rg` on the node via exec is much faster.
+Searching a whole remote tree file by file costs one network round trip per file, so searches run on the node that holds the data (see "Large reads through the mount" in [Open questions](#9-open-questions)).
 
 ### Command routing
 
@@ -81,8 +85,8 @@ cd /nod/vm1/srv/api && npm test      # runs on vm1
 cd /tmp && npm test                  # runs in the hive itself
 ```
 
-- Agents send whole command strings (`bash -c "cd /nod/... && ..."`), so the shell looks at the cwd **and** at the first `/nod/<node>` in the string. It doesn't try to fully parse shell syntax: the rules stay simple and predictable, and an ambiguous command produces a warning instead of a silent guess.
-- **Several nodes in one command** (`diff /nod/desktop/... /nod/vm1/...`): runs in the hive; files are read through the mount. Exception: `cp`/`mv` between nodes are turned into a direct node → node transfer, so large files don't pass through the hive twice.
+- Agents send whole command strings (`bash -c "cd /nod/... && ..."`), so the shell looks at the cwd **and** at the first `/nod/<node>` in the string. It doesn't try to fully parse shell syntax: the rules stay simple and predictable, and an ambiguous command is never silently guessed (whether it is refused or warned about is open; see "Ambiguous routing" in [Open questions](#9-open-questions)).
+- **Several nodes in one command** (`diff /nod/desktop/... /nod/vm1/...`): runs in the hive and reads the named files from their nodes (through the mount, or by fetching only those files if there is none). Exception: `cp`/`mv` between nodes are turned into a direct node → node transfer, so large files don't pass through the hive twice.
 - Paths are translated both ways: `/nod/desktop/C/x` → `C:\x` going out, and paths in the output (e.g. error locations) back to `/nod/...`, so the agent can open them.
 - Windows nodes run agent commands in a bash-compatible shell (Git Bash or WSL), because agents write bash syntax.
 - Environment, stdin, timeouts and Ctrl+C reach the remote process; background processes are tracked and cleaned up.
@@ -108,15 +112,16 @@ Network latency per command is one round trip, the same as SSH, and negligible n
 
 ```yaml
 name: dev
-runtime: docker
+runtime: podman
 placement: labserver          # or local, auto
 image: hivemind/base
-tools: [python, node, cuda]
+tools: [python, node]         # for commands run in the hive itself; project tools live on the nodes
 agents: [claude, codex]
 state: /nod/labserver/hive-state/dev
 nodes:
-  desktop: { "C:/proj": rw }
-  gpu1:    { "/data/exp": r }
+  desktop:   { "C:/proj": rw }
+  gpu1:      { "/data/exp": r }
+  labserver: { "/hive-state/dev": rw }
 resources: { cpu: 4, mem: 8G }
 ```
 
@@ -207,7 +212,7 @@ Whether a device is a controller depends on holding a controller key, not on whi
 | `x` | run commands whose working directory is inside that path (the command is then sandboxed to the hive's paths; see [Command sandboxing](#command-sandboxing)) |
 
 ```yaml
-# node agent config on "desktop"
+# effective permissions on "desktop" (ceiling ∩ grants), as `hm policy show desktop` would print them
 hives:
   dev:
     run_as: rim          # never root/Administrator
@@ -321,8 +326,8 @@ SemVer. While on 0.x, a minor version bump may break compatibility.
 
 | Version | Milestone |
 |---|---|
-| 0.0.x | Core prototype: node agent ops, connection, basic permissions |
-| **0.1.0** | `/nod` mount + `hm exec`. First public release: agent works across machines |
+| 0.0.x | PoCs for the design risks in [Open questions](#9-open-questions), then the core prototype: node agent ops, connection, basic permissions |
+| **0.1.0** | `/nod` namespace + `hm exec` (with or without a mount, as the PoCs decide). First public release: agent works across machines |
 | 0.2.0 | Direct node → node copy |
 | 0.3.0 | File explorer |
 | 0.4.0 | Interactive shell (`cd` → node's native shell) |
@@ -345,7 +350,7 @@ The **wire protocol has its own version**, separate from the app version. Nodes 
 | Remote file access | sshfs, rclone mount | one remote at a time, no exec routing |
 | Prior art: remote machines in your namespace | Plan 9 (`/n`, `cpu`), u-root `cpu` | the original idea HiveMind builds on; per-user, Unix-centric, no per-path permissions delegated to agents |
 
-We haven't found a tool that combines a mounted multi-machine namespace, running commands where the files are, native per-OS shells, and per-hive permissions set by the node.
+We haven't found a tool that combines a multi-machine namespace, running commands where the files are, native per-OS shells, and per-hive permissions set by the node.
 
 ### Why not just SSH?
 
@@ -353,7 +358,7 @@ For one person reaching one machine, SSH is enough. HiveMind doesn't replace SSH
 
 | | SSH | HiveMind |
 |---|---|---|
-| Agent tools | Built-in Read/Edit/Grep don't reach remote files; every edit becomes `ssh host '...'` with nested quoting (bash inside PowerShell) | Remote files are ordinary paths; built-in tools just work |
+| Agent tools | Built-in Read/Edit/Grep don't reach remote files; every edit becomes `ssh host '...'` with nested quoting (bash inside PowerShell) | Remote files are ordinary paths under `/nod`; built-in tools work on them (through a mount, or mapped to node operations; see [Open questions](#9-open-questions)) |
 | Several machines | One connection per machine; comparing or searching across them needs a script | `diff /nod/desktop/... /nod/vm1/...`, `grep ... /nod/*/var/log/...` |
 | Permission unit | A whole account | Per hive, per path, r/w/x |
 | Agent holding the key | Can do anything that account can | Only the granted paths |
@@ -390,7 +395,7 @@ Mounting remote machines into one namespace, and moving computation to the data,
 | Hiding remoteness, and why it breaks | Waldo et al., *A Note on Distributed Computing* (Sun Labs, 1994) | Treating remote operations as local ignores latency and partial failure, so it fails in exactly those cases | Remoteness stays visible: requests fail fast and clearly, never hang; cost shows in the interface |
 | Cost of user-space file systems | [To FUSE or Not to FUSE](https://www.usenix.org/conference/fast17/technical-sessions/presentation/vangoor) (FAST 2017) | FUSE costs from negligible to −83% throughput and up to 4× latency, depending on workload | A FUSE mount is not free; metadata-heavy scans (search, glob) are the bad case |
 | Moving computation to the data | Near-data processing: [Willow](https://usenix.org/conference/osdi14/technical-sessions/presentation/seshadri) (OSDI 2014), [Biscuit](https://ieeexplore.ieee.org/document/7551390) (ISCA 2016), earlier active disks | Running work where data lives avoids a host round trip per data-dependent operation | Run commands on the node that holds the files; push search down instead of reading through a mount |
-| Distributed and network file systems | NFS, AFS, Ceph | Shared storage with caching and consistency protocols | Not adopted: data stays on its node, one writer per path, no distributed storage |
+| Distributed and network file systems | NFS, AFS, Ceph | Shared storage with caching and consistency protocols | Not adopted: data stays on its node, no distributed storage; sub-hives get one writer per path |
 | Remote development | VS Code Remote, JetBrains Gateway | Put a server next to the files instead of mounting them | Same placement idea, across many machines at once |
 
 Recent work on agents (2023–2026) adds a second set:
@@ -431,7 +436,7 @@ What could make this design fail. Each risk names the proof of concept (PoC) tha
 
 | Risk | Why it matters | Checked by |
 |---|---|---|
-| The core promise is still an open question | §3 promises that ordinary Read/Edit/Grep work because `/nod` is a real filesystem, while "Mount or namespace only" below questions that mount. The hive ↔ node protocol, the hive runtime (FUSE) and the scope of 0.1.0 all wait on it. | Agent runtime PoC + mount PoC: run the same tasks with and without the mount (bytes, round trips, tokens, steps) |
+| The core promise is still an open question | §3 promises that ordinary file tools work on `/nod` paths, which is simplest with a real filesystem mount, while "Mount or namespace only" below questions that mount. The hive ↔ node protocol, the hive runtime (FUSE) and the scope of 0.1.0 all wait on it. | Agent runtime PoC + mount PoC: run the same tasks with and without the mount (bytes, round trips, tokens, steps) |
 | cwd routing hides that environments differ | Changing directory changes the OS, installed tools, environment and shell. Likely breakages: scripts that `cd` or use relative paths, `$(...)`, pipes and subshells, a tool present in the hive but not on the node. Translating paths back in output can never be complete. | Routing PoC: replay real agent command logs; measure how many route correctly, are ambiguous, or route wrong |
 | Dependence on agent runtime internals | Built-in file tools run inside the agent process, not through the shell. Redirecting them without a mount relies on runtime options and hooks (e.g. a system `rg` instead of the bundled one) that change every few weeks. | Agent runtime PoC on Claude Code and Codex; prefer mechanisms that survive runtime updates |
 | Many decisions, no evidence | Permissions, delegation, access requests, sandboxing and hive features are marked **Decided** with no code behind them, and the scope is large for a small team. | Not a PoC: build only what the PoCs need; treat decisions past 0.1.0 as direction and revisit them after the PoCs |
@@ -446,7 +451,7 @@ Not at risk, whichever way the mount question goes: the permission model (ceilin
 - **Hive ↔ node protocol**: 9P vs. a custom protocol over gRPC/QUIC. The design must minimize round trips (batching, readahead, metadata caching).
 - **Network**: recommended: Tailscale installed on each device (not embedded at first), transport behind an interface so Headscale or iroh can replace it.
 - **Node enrollment and identity**: `hm join` flow.
-- **Offline nodes**: a sleeping laptop must not hang the agent on the mount. Proposed: move from "Can wait" to here; short timeouts, fail fast, offline state in `info`.
+- **Offline nodes**: a sleeping laptop must not hang the agent. Direction: short timeouts, fail fast, offline state in `info`.
 - **Ambiguous routing**: when the shell can't tell which node a command is for, refuse (with a hint) or warn and run in the hive? Recommended: refuse, since a wrong guess could run a destructive command on the wrong machine.
 - **Host mode**: let an agent installed on the host (not in the hive) use `/nod` and `hm exec`? Convenient, but on a controller device the agent could reach the controller key and sign itself wider grants. Options: unsupported, or allowed only on non-controller devices / with a warning.
 - **Paths outside the grant**: hidden entirely, or visible but `EACCES`? Recommended: hidden (reveals less).
@@ -456,7 +461,7 @@ Not at risk, whichever way the mount question goes: the permission model (ceilin
 - Human vs. agent: an "actor" field on every request in v1, with an approval flow for agent writes and exec later?
 - Windows drive mapping: recommended `/nod/<node>/C/...`, `/nod/<node>/D/...`.
 - Interactive shell: the hive shell intercepts `cd` only, plus an escape key; remote cwd tracked via OSC 7.
-- Offline node behavior, audit logging, session reattach across devices.
+- Audit logging, session reattach across devices.
 - Nested hives: how revoking a parent's grant cascades to its sub-hives, and how the delegation chain is audit-logged.
 - Node agent resource use. Direction: *pay for what you use*. An idle agent does almost nothing. Background features (session hold, change notification, metadata cache) are opt-in per hive. Optional resource caps per hive (CPU, memory, transfer rate, priority), unlimited by default.
 - Flexible hive features (the design above keeps room for them):
@@ -468,5 +473,5 @@ Not at risk, whichever way the mount question goes: the permission model (ceilin
   - **Several people attached** to one hive at once, with the actor recorded on each request.
   - **Write staging**: agent writes go to an overlay in the hive; `hm diff` shows the changes across machines; `hm apply` / `hm discard`. A concrete form of the approval flow for agent writes. Covers file writes only, not side effects of commands run on nodes.
   - **Latency-aware placement** (`placement: auto`): measure RTT from candidate hosts to each node, weight by usage, place the hive where total latency is lowest, suggest a move when usage changes.
-- **Large reads through the mount** (direction decided, mechanism later): one agent in the hive stays the model; per-node LLM agents talking to a top agent were considered and not adopted as the default (summaries lose detail for cross-machine work, prompt injection can spread between agents, agent logins and token cost on every node, slower and non-deterministic). Instead, when an action would read a lot through `/nod` (a big file or tree), HiveMind switches to a cheaper path automatically. Cases that hit the mount: the agent's built-in search tools (Grep/Glob run in the hive), and commands spanning several nodes, which run in the hive. Ideas, unsettled: a size/file-count threshold; pushing the search down to each node and merging results in the hive; a node-side search operation in the protocol. Heavy multi-step local work can later go to a sub-hive on that node (delegation, hive on a node).
+- **Large reads through the mount** (direction decided, mechanism later): one agent in the hive stays the model; per-node LLM agents talking to a top agent were considered and not adopted as the default (summaries lose detail for cross-machine work, prompt injection can spread between agents, agent logins and token cost on every node, slower and non-deterministic). Proposed: searches (`rg`, `grep -r`, `find`, the agent's Grep/Glob) are recognized by kind and pushed down to the nodes that hold the data, with results merged in the hive; no size threshold decides routing. The only thresholds are a cap on result output and detection of scans through the mount (logged, as a sign that something bypassed pushdown). How this is wired depends on "Mount or namespace only" above. Heavy multi-step local work can later go to a sub-hive on that node (delegation, hive on a node).
 - File explorer: recommended: the hive exports `/nod` over WebDAV/SMB (native explorers mount it as a network drive) and uses server-side copy for node → node transfers. The web UI is the dashboard's file explorer screen (see [Dashboard](#dashboard)).
