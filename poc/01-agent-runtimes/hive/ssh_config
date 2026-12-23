@@ -1,0 +1,17 @@
+# Isolated throwaway network with fixed addresses; host keys change on every rebuild.
+Host vm1
+  HostName @NET@.11
+Host vm2
+  HostName @NET@.12
+Host vm1 vm2
+  User dev
+  IdentityFile /keys/id_ed25519
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  BatchMode yes
+  ConnectTimeout 2
+  ServerAliveInterval 1
+  ServerAliveCountMax 2
+  ControlMaster no
+  ControlPath /tmp/hm-ssh-%h

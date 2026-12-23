@@ -1,0 +1,10 @@
+# Stage 2 only: the tasks, and one login for all variants. The volume is created by stage2.py.
+services:
+  hive:
+    volumes:
+      - ./stage2:/stage2:ro
+      - login:/home/dev/login
+volumes:
+  login:
+    name: hm-poc1-login
+    external: true

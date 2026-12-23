@@ -1,0 +1,9 @@
+# Ubuntu 23.10 and later: lets these two programs make user namespaces. Installed once, by root.
+abi <abi/4.0>,
+include <tunables/global>
+profile hm-bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+}
+profile hm-exec /opt/hm/hm-exec flags=(unconfined) {
+  userns,
+}

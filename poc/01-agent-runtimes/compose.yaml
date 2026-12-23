@@ -1,0 +1,50 @@
+# Throwaway PoC environment. No ports are published and no host files are mounted
+# except this folder's tests (read-only) and results.
+name: hm-poc1 # see env.sh: one project per variant
+
+x-node: &node
+  build: ./node
+  image: hm-poc1-node
+  init: true
+  cap_add: [NET_ADMIN] # tc netem
+  environment:
+    HM_DELAY_MS: ${HM_DELAY_MS:-0}
+  volumes:
+    - pubkey:/keys:ro
+
+services:
+  hive:
+    build:
+      context: ./hive
+      args: { HM_VARIANT: "${HM_VARIANT:-b}" }
+    image: hm-poc1-hive-${HM_VARIANT:-b}
+    environment:
+      HM_NET: ${HM_NET:-172.31.77}
+      HM_RUNTIME: ${HM_RUNTIME:-claude}
+    init: true
+    volumes:
+      - pubkey:/pubkey
+      - claude-state:/home/dev/.claude
+      - ./tests:/tests:ro
+      - ./results/${HM_ENV:-b}:/results
+    networks:
+      net: { ipv4_address: "${HM_NET:-172.31.77}.10" }
+  vm1:
+    <<: *node
+    hostname: vm1
+    networks:
+      net: { ipv4_address: "${HM_NET:-172.31.77}.11" }
+  vm2:
+    <<: *node
+    hostname: vm2
+    networks:
+      net: { ipv4_address: "${HM_NET:-172.31.77}.12" }
+
+networks:
+  net:
+    ipam:
+      config: [{ subnet: "${HM_NET:-172.31.77}.0/24" }]
+
+volumes:
+  pubkey:
+  claude-state: # holds the login; removed by `docker compose down -v`

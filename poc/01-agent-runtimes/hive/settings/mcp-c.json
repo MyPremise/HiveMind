@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "nod": {
+      "type": "stdio",
+      "command": "/opt/hm/mcp.py",
+      "args": [],
+      "alwaysLoad": true
+    }
+  }
+}

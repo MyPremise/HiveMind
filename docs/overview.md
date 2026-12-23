@@ -1,7 +1,7 @@
 # HiveMind — Design Overview
 
 > Status: design, pre-code. Living document: decisions marked **Decided**, the rest under [Open questions](#9-open-questions).
-> Last updated: 2026-12-12
+> Last updated: 2026-12-22
 
 ## 1. What it is
 
@@ -75,6 +75,30 @@ Agents don't use an interactive terminal: they run one-shot commands and use fil
 
 Searching a whole remote tree file by file costs one network round trip per file, so searches run on the node that holds the data (see "Large reads through the mount" in [Open questions](#9-open-questions)).
 
+### Where an action runs
+
+**Decided: what decides the place is who consumes the file contents.**
+
+| Consumer | Examples | What crosses the network |
+|---|---|---|
+| The LLM | reading code, checking an edit | only the part it will see |
+| A program | `grep`, `npm test`, `git status`, builds | the command and its output; files are read on the node |
+| Nobody | `ls`, `mv`, `rm`, `cp` | metadata only (a copy between nodes is a transfer) |
+
+| # | Action | Runs |
+|---|---|---|
+| 1 | Read, edit or list files | one request to the node: a read returns the needed range, an edit sends the change and returns a diff, a listing returns one directory with its metadata |
+| 2 | A command about one node (search, test, git, build) | on that node |
+| 3 | A search across several nodes | on each node in parallel, merged in the hive |
+| 4 | A comparison across nodes (`diff`) | hashes first; only files that differ are fetched to the hive |
+| 5 | A copy between nodes | directly node → node (0.1.0: through the hive) |
+| 6 | A command that involves no node | in the hive |
+| 7 | Anything else, or undecidable | refused, with a hint on how to name the place explicitly (`hm exec <node> -- ...`) |
+
+When a command reads from a node and writes to the hive (`cat /nod/vm1/log > /tmp/out`), the read runs on the node and the output is saved in the hive.
+
+Rule 1 depends on whether an agent's built-in file tools can be mapped to node requests; otherwise they go through the mount (see "Mount or namespace only" in [Open questions](#9-open-questions)).
+
 ### Command routing
 
 **Decided: the hive's shell picks the node from the working directory (cwd), so an agent's ordinary Bash tool runs commands where the files are.**
@@ -85,8 +109,8 @@ cd /nod/vm1/srv/api && npm test      # runs on vm1
 cd /tmp && npm test                  # runs in the hive itself
 ```
 
-- Agents send whole command strings (`bash -c "cd /nod/... && ..."`), so the shell looks at the cwd **and** at the first `/nod/<node>` in the string. It doesn't try to fully parse shell syntax: the rules stay simple and predictable, and an ambiguous command is never silently guessed (whether it is refused or warned about is open; see "Ambiguous routing" in [Open questions](#9-open-questions)).
-- **Several nodes in one command** (`diff /nod/desktop/... /nod/vm1/...`): runs in the hive and reads the named files from their nodes (through the mount, or by fetching only those files if there is none). Exception: `cp`/`mv` between nodes are turned into a direct node → node transfer, so large files don't pass through the hive twice.
+- Agents send whole command strings (`bash -c "cd /nod/... && ..."`), so the shell looks at the cwd **and** at the first `/nod/<node>` in the string. It doesn't try to fully parse shell syntax: the rules stay simple and predictable, and an ambiguous command is refused with a hint, never guessed (what exactly counts as ambiguous is open; see "Ambiguous routing" in [Open questions](#9-open-questions)).
+- **Several nodes in one command** (`diff /nod/desktop/... /nod/vm1/...`): follows rules 3–5 in [Where an action runs](#where-an-action-runs).
 - Paths are translated both ways: `/nod/desktop/C/x` → `C:\x` going out, and paths in the output (e.g. error locations) back to `/nod/...`, so the agent can open them.
 - Windows nodes run agent commands in a bash-compatible shell (Git Bash or WSL), because agents write bash syntax.
 - Environment, stdin, timeouts and Ctrl+C reach the remote process; background processes are tracked and cleaned up.
@@ -174,7 +198,7 @@ Planned screens:
 | File explorer | all nodes as one tree; drag to copy node → node directly | roadmap 0.3.0 |
 | Agent activity | live commands per node, files touched, stop button | actor field on requests |
 | Write staging review | changes across machines as a diff; apply or discard | write staging |
-| Approval inbox | destructive commands, ambiguous routing awaiting a person | approval flow for agent actions |
+| Approval inbox | destructive commands awaiting a person | approval flow for agent actions |
 | Permissions | effective permissions per node and hive, delegation tree | `hm policy show`, delegation |
 | Audit log | who (person or agent) did what, where | audit logging |
 | Web terminal | a node's native shell in the browser (xterm.js) | roadmap 0.4.0 |
@@ -241,6 +265,21 @@ The effective permission is the grant **∩** the ceiling. A compromised control
 - Default is deny. Expose only the listed paths.
 - Permissions are checked against the **real path after resolving symlinks**, on every OS. A link inside an allowed path that points outside it (e.g. `proj/evil → ~/.ssh`) gives no access. The check and the access must be atomic, so a link swapped in between can't slip through (no TOCTOU).
 - The node's config is final. The hive can only request.
+
+### Keys
+
+**Decided: two kinds of keys with separate jobs.**
+
+| | Controller key | Hive key |
+|---|---|---|
+| Job | signs permissions ("hive `dev` may `rw` on `C:/proj`") | connects to nodes ("I am hive `dev`") |
+| Used | only when permissions change | on every connection |
+| If stolen | the thief can issue any grant within the ceilings | the thief gets only what that hive was granted |
+| Kept | outside every hive | inside the hive |
+
+- One key pair per hive, made when the hive is created (never part of the image). A grant names the hive's public key, so a node needs no manual step for a new hive: it checks the controller's signature and stores the grant.
+- Nodes store public keys only. Encryption keys for each connection are temporary and made by the transport.
+- The network (e.g. Tailscale) identifies a device, not a hive, so hive and node always authenticate each other with their own keys.
 
 ### Command sandboxing
 
@@ -327,13 +366,17 @@ SemVer. While on 0.x, a minor version bump may break compatibility.
 | Version | Milestone |
 |---|---|
 | 0.0.x | PoCs for the design risks in [Open questions](#9-open-questions), then the core prototype: node agent ops, connection, basic permissions |
-| **0.1.0** | `/nod` namespace + `hm exec` (with or without a mount, as the PoCs decide). First public release: agent works across machines |
+| **0.1.0** | `/nod` namespace + `hm exec` (with or without a mount, as the PoCs decide). Linux and Windows nodes. First public release: agent works across machines |
 | 0.2.0 | Direct node → node copy |
 | 0.3.0 | File explorer |
 | 0.4.0 | Interactive shell (`cd` → node's native shell) |
 | 0.5.0 | MCP server polish |
 | 0.6–0.9 | Hardening |
 | **1.0.0** | Stability criteria, not features: wire protocol and config format frozen with a compatibility promise, security reviewed, install verified on Linux/Windows/macOS |
+
+**Decided: 0.1.0 supports Linux and Windows nodes; macOS nodes come later.** The macOS parts of this document describe that direction. How commands are isolated on Windows nodes in 0.1.0 is open (see [Open questions](#9-open-questions)).
+
+**Decided: 0.1.0 supports Linux and Windows controllers.** The hive is a Linux environment on either; on Windows the container runtime runs it inside a Linux VM (WSL2 or Hyper-V). A controller can also be a node, so a Windows laptop can run a hive and expose its own files to it.
 
 The **wire protocol has its own version**, separate from the app version. Nodes upgrade at different times, so the hive and the node check protocol compatibility when they connect.
 
@@ -447,14 +490,15 @@ Not at risk, whichever way the mount question goes: the permission model (ceilin
 **Big picture (settle before code)**
 - **Mount or namespace only** (under review): does the core need a POSIX mount of `/nod`, or only the namespace plus action placement (run single-node actions on the node, agent file tools mapped to node operations, multi-node actions as explicit operations or by moving only the files a command names, unclear cases refused with guidance)? Without a mount the hive needs no FUSE, the large-read problem mostly disappears and failures stay per request; arbitrary tools on paths from several nodes stop working. A mount could stay as an optional compatibility view. To be decided by running the same tasks both ways (bytes, round trips, tokens, steps). See [Related research](#related-research).
 - **Components and placement**: where `hm` runs, which machine hosts a hive. Recommended: a hive runs in a container or lightweight VM, which isolates agents. Direction (see [The hive](#the-hive)): support both; default local on the controller, recommended on a server near the nodes when nodes are remote.
-  - *0.1.0 runtime (under discussion)*: when the hive runs on the controller, runtime isolation is the only wall between a possibly prompt-injected agent and the controller key, so this is a security choice. Mounting `/nod` inside a rootful Docker container needs `CAP_SYS_ADMIN` + `/dev/fuse`, which weakens exactly that isolation; a rootless container (Podman, or rootless Docker) can mount FUSE inside its user namespace with only `/dev/fuse`. On Windows/macOS both run inside a VM, so the host (and its key) sits behind a VM boundary; on Linux the kernel is shared. A raw WSL2 distro is Windows-only and by default auto-mounts `C:\` and lets Linux run Windows executables (interop), both of which must be turned off. Leaning: rootless container first (Podman preferred; the Docker-compatible API covers both with one client), rootful Docker only with a warning, a lightweight VM runtime later, plain-process mode for development only. Constraint for the protocol choice: an unprivileged mount means a FUSE client in the hive, not the kernel 9P client.
+  - *0.1.0 runtime (under discussion)*: when the hive runs on the controller, runtime isolation is the only wall between a possibly prompt-injected agent and the controller key, so this is a security choice. Mounting `/nod` inside a rootful Docker container needs `CAP_SYS_ADMIN` + `/dev/fuse`, which weakens exactly that isolation; a rootless container (Podman, or rootless Docker) can mount FUSE inside its user namespace with only `/dev/fuse`. On Windows/macOS both run inside a VM, so the host (and its key) sits behind a VM boundary (to verify for Podman on WSL2: if the VM itself mounts `C:\`, an agent that escapes the container may reach the key); on Linux the kernel is shared. A raw WSL2 distro is Windows-only and by default auto-mounts `C:\` and lets Linux run Windows executables (interop), both of which must be turned off. Leaning: rootless container first (Podman preferred; the Docker-compatible API covers both with one client), rootful Docker only with a warning, a lightweight VM runtime later, plain-process mode for development only. Constraint for the protocol choice: an unprivileged mount means a FUSE client in the hive, not the kernel 9P client.
 - **Hive ↔ node protocol**: 9P vs. a custom protocol over gRPC/QUIC. The design must minimize round trips (batching, readahead, metadata caching).
 - **Network**: recommended: Tailscale installed on each device (not embedded at first), transport behind an interface so Headscale or iroh can replace it.
 - **Node enrollment and identity**: `hm join` flow.
 - **Offline nodes**: a sleeping laptop must not hang the agent. Direction: short timeouts, fail fast, offline state in `info`.
-- **Ambiguous routing**: when the shell can't tell which node a command is for, refuse (with a hint) or warn and run in the hive? Recommended: refuse, since a wrong guess could run a destructive command on the wrong machine.
+- **Ambiguous routing**: ambiguous commands are refused with a hint (decided), but what counts as ambiguous is not. Proposed: the location candidates conflict, or a command involving a node has a path known only at run time (`cd $DIR`). Also open: when the working directory is on a node, does a path such as `/tmp/out` mean the node's or the hive's? The agent's built-in tools would look in the hive.
 - **Host mode**: let an agent installed on the host (not in the hive) use `/nod` and `hm exec`? Convenient, but on a controller device the agent could reach the controller key and sign itself wider grants. Options: unsupported, or allowed only on non-controller devices / with a warning.
 - **Paths outside the grant**: hidden entirely, or visible but `EACCES`? Recommended: hidden (reveals less).
+- **Windows nodes in 0.1.0**: how commands are isolated (AppContainer, a dedicated low-privilege account with fixed folder permissions, or no isolation with a warning), which bash runs agent commands (Git Bash or WSL), and how far paths in output are translated back.
 - **Credentials and network for commands on nodes**: commands under `/nod/<node>` run on the node, so tools such as `git` and `npm` must be installed there and use the node's credentials and network. The default sandbox denies most of the home directory, so `git push` or `gh pr create` fails without SSH keys or tokens. Options: (a) forward credentials from the hive, like SSH agent forwarding (no keys on the node, but a prompt-injected agent can use them too); (b) grant the credential paths (e.g. `~/.config/gh`) to a hive explicitly (simple, but hands the node owner's account to the agent); (c) actions that leave the machine (push, publish) run only after a person approves. Decide together with network egress: `npm install` needs the registry too. A missing tool on a node returns an error with a hint, never a silent fallback to the hive (slow through the mount, and native builds would target the wrong OS); node `info` lists installed tools so agents can check first.
 
 **Can wait**
@@ -474,4 +518,5 @@ Not at risk, whichever way the mount question goes: the permission model (ceilin
   - **Write staging**: agent writes go to an overlay in the hive; `hm diff` shows the changes across machines; `hm apply` / `hm discard`. A concrete form of the approval flow for agent writes. Covers file writes only, not side effects of commands run on nodes.
   - **Latency-aware placement** (`placement: auto`): measure RTT from candidate hosts to each node, weight by usage, place the hive where total latency is lowest, suggest a move when usage changes.
 - **Large reads through the mount** (direction decided, mechanism later): one agent in the hive stays the model; per-node LLM agents talking to a top agent were considered and not adopted as the default (summaries lose detail for cross-machine work, prompt injection can spread between agents, agent logins and token cost on every node, slower and non-deterministic). Proposed: searches (`rg`, `grep -r`, `find`, the agent's Grep/Glob) are recognized by kind and pushed down to the nodes that hold the data, with results merged in the hive; no size threshold decides routing. The only thresholds are a cap on result output and detection of scans through the mount (logged, as a sign that something bypassed pushdown). How this is wired depends on "Mount or namespace only" above. Heavy multi-step local work can later go to a sub-hive on that node (delegation, hive on a node).
+- **Optional AI agents on nodes** (undecided): one agent in the hive stays the default. An opt-in agent on a node could take over heavy local work and return a report. Trade-offs: less data crosses the network, but summaries lose detail, every such node needs an agent login and tokens, and prompt injection can spread between agents. It would have to run under the same grant and sandbox as the hive that called it. Alternative with one permission model: a sub-hive on that node.
 - File explorer: recommended: the hive exports `/nod` over WebDAV/SMB (native explorers mount it as a network drive) and uses server-side copy for node → node transfers. The web UI is the dashboard's file explorer screen (see [Dashboard](#dashboard)).
